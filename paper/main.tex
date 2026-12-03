@@ -1,0 +1,505 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\title{Encrypted Tree Inference with Exact SHAP,\\and What the Explanations Give Away}
+\author{Ekin Do\u{g}u Boztepe\\
+Independent Researcher, Istanbul, T\"urkiye}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A client wants a prediction from a tree model and the reasons for it, without showing
+its input to the server; the model owner does not want to hand over the model. We serve
+oblivious tree ensembles, the kind CatBoost trains, under TFHE so that one encrypted
+request returns the prediction and its exact interventional SHAP vector. The key fact is
+that the SHAP vector of an oblivious tree depends on the input only through the tree's
+$D$ comparison bits, so it can be tabulated per leaf in the clear and looked up under
+encryption: the server runs $D$ encrypted comparisons and one lookup per feature the
+tree uses. Input encoding is exact and the only error is fixed-point rounding of the
+outputs, bounded by $T/(2s)$ for $T$ trees at scale $s$. On five tabular datasets a
+CatBoost model of 30 trees of depth 4 matches a 100-tree random forest's AUC. On a
+rented 8-vCPU server it answered with its SHAP vector in 2.4 to 4.2\,s per request,
+against 6.0 to 6.7\,s for Concrete-ML's XGBoost of the same shape and 18.7 to 21.1\,s
+for depth 6, neither of which returns an explanation; if the owner publishes the split
+thresholds and keeps only the tables secret, it answered in 0.56 to 0.75\,s. We then
+measure the other side: a client that can query the server copies a 3-tree model
+exactly in about 700 to 2500 queries, and none of the defences we tried (output noise,
+coarser outputs, hidden or uniform quantiser edges, approve/decline answers) raises that
+past a few thousand queries at a price an honest client would accept. The 30-tree model
+takes 65K to 262K queries to copy exactly even with its structure given away, but a copy
+that agrees with 99\% of its decisions still takes only 16K to 65K. A per-client request
+budget is what remains. The implementation is open source.
+\end{abstract}
+
+\section{Introduction}
+
+Credit scoring, fraud screening and medical triage are often served by gradient-boosted
+trees on tabular data, and in several of these settings an answer must come with its
+reasons: regulation or plain trust asks why a loan was declined. Two privacy goals pull
+against that. The client may not want to reveal the input (an income, a diagnosis) to
+whoever runs the model, and the model owner may not want to give the model away.
+Fully homomorphic encryption (FHE) addresses the first goal: the client encrypts its
+input, the server evaluates the model on the ciphertext, and only the client can decrypt
+the answer. Existing open-source FHE tree inference returns the prediction alone,
+however, and computing a Shapley explanation~\cite{lundberg2020} under encryption is
+generally far more expensive than the prediction.
+
+We observe that for \emph{oblivious} trees, where every node of a level tests the same
+feature against the same threshold, the exact interventional SHAP vector is a function of
+the leaf the input reaches. It can therefore be computed once per leaf in the clear and
+served as an encrypted table lookup, at roughly the cost of the prediction. CatBoost
+trains exactly this kind of tree~\cite{catboost}, so the method applies to models that
+are already in production rather than to a special model family. Then, because an
+explanation tells a client more than a score, we measure how quickly a client who can
+query the encrypted service copies the model, and what the obvious defences cost.
+
+Our contributions:
+\begin{itemize}
+\item A proof that the SHAP vector of an oblivious tree depends on the input only
+  through its $D$ comparison bits, and a TFHE circuit that serves prediction and exact
+  SHAP vector in one request with $D$ plus (features used) bootstraps per tree
+  (Sections~\ref{sec:table} and~\ref{sec:circuit}).
+\item Measurements on five tabular datasets: accuracy against a random forest, and
+  latency against Concrete-ML~\cite{concreteml} on the same Concrete version, on a
+  desktop and on a rented server (Section~\ref{sec:speed}).
+\item A model-extraction study of encrypted explanation serving: exact and approximate
+  copying attacks, five defences each measured for the honest client's loss, the
+  attacker's cost and its FHE cost, and the effect of model size
+  (Section~\ref{sec:attack}).
+\item \texttt{cipherforest}, an Apache-2.0 Python library implementing all of the above,
+  with CatBoost import (numeric, missing and categorical features, multiclass), key
+  reuse across retrained models and per-key request budgets.\footnote{%
+  \url{https://github.com/ekinboztepe/cipherforest}, installable with
+  \texttt{pip install cipherforest}. Every number in this paper is from
+  \texttt{experiments/RESULTS.md} in that repository, which names the script and raw
+  output behind it. This text describes version 0.3.1.}
+\end{itemize}
+To our knowledge this is the first open-source implementation of encrypted exact SHAP
+for tree ensembles. It is not the first system to compute SHAP for trees privately;
+Section~\ref{sec:related} discusses the closest work.
+
+\section{Setting}\label{sec:setting}
+
+There are three parties. The \emph{model owner} trains a model and exports two files:
+\texttt{server.zip} (the compiled circuit, which contains the thresholds and SHAP tables)
+and \texttt{client.json} (the input encoder, the output scale, the base value and which
+features the model uses). The \emph{server} holds \texttt{server.zip} and evaluates the
+circuit on ciphertexts. The \emph{client} holds \texttt{client.json} and its secret key,
+encrypts its input, and decrypts the answer.
+
+The server is semi-honest: it runs the circuit it was given. It learns that a request
+arrived, its size and how long it took, which are the same for every input since the
+circuit has no data-dependent branches. It learns nothing about the input, the
+prediction or the explanation. The client learns the decrypted answer and what
+\texttt{client.json} contains. Section~\ref{sec:attack} measures what it learns from
+many answers.
+
+TFHE~\cite{tfhe} is a fully homomorphic scheme whose programmable bootstrapping (PBS)
+evaluates any lookup table on an encrypted small integer while refreshing its noise.
+Concrete~\cite{concrete} compiles a Python function on integers into such a circuit. A
+PBS is the expensive operation, so we count them.
+
+\section{Exact SHAP of an oblivious tree is a table}\label{sec:table}
+
+An oblivious tree of depth $D$ tests one pair (feature $f_j$, threshold $t_j$) at every
+node of level $j$, the same pair across the level. Its $D$ comparison bits
+$c_j(x) = [x_{f_j} > t_j]$ are the binary digits of the leaf index, and the tree outputs
+the value of that leaf.
+
+Interventional SHAP~\cite{janzing2020,lundberg2020} explains $f(x)$ against a background
+set $B$. The value of a coalition $S$ of features is
+\[
+  v_x(S) = \frac{1}{|B|}\sum_{b\in B} f(x_S, b_{\bar S}),
+\]
+the model with the features outside $S$ replaced by the background row's. The Shapley
+value $\phi_i(x)$ is the usual weighted average of $v_x(S\cup\{i\}) - v_x(S)$ over
+coalitions $S$ not containing $i$.
+
+\begin{proposition}
+For an oblivious tree, $\phi(x)$ depends on $x$ only through $c(x)\in\{0,1\}^D$.
+\end{proposition}
+\begin{proof}
+In the hybrid input $(x_S, b_{\bar S})$, the bit of level $j$ is $c_j(x)$ if $f_j\in S$
+and $c_j(b)$ otherwise. So $f(x_S, b_{\bar S})$, and with it $v_x(S)$ for every $S$, is a
+function of $c(x)$ and $B$ only. The Shapley values are fixed linear combinations of the
+$v_x(S)$, so they are a function of $c(x)$ too.
+\end{proof}
+
+Only features the tree tests can have nonzero values, since a feature it never tests does
+not change any $v_x(S)$. So a tree has at most $2^D$ distinct SHAP vectors, one per leaf,
+over its $m\le D$ distinct features. We compute them once in the clear, for each leaf by
+brute force over the $m$ features against the background. For an ensemble, SHAP values
+add over trees. Our tests check the tables against brute-force permutation Shapley values
+on 150 random trees (depth 1 to 5, repeated features): they are equal to $10^{-9}$. For
+an imported CatBoost model the tables agree to $10^{-9}$ with brute-force Shapley values
+computed from CatBoost's own predictions, and to $10^{-6}$ with
+\texttt{shap.TreeExplainer}, which works in single precision there.
+
+\section{The circuit}\label{sec:circuit}
+
+\paragraph{Inputs.} Each feature has a sorted list of edges, and the client encodes $x$
+as the number of edges below it. Every threshold of the model is one of these edges, say
+$e_k$, so $x > e_k$ exactly when the code is above $k$, and encoding loses nothing for
+the model's decisions. For CatBoost the edges are the model's own borders plus 32
+training quantiles per feature, so \texttt{client.json} does not list only the
+thresholds. A missing value is encoded below or above every edge, as the model's NaN
+mode sends it. A categorical feature is encoded as the position of its category in the
+list seen in training (anything else gets one more code), and a categorical split,
+one-hot or CTR, becomes a table of one bit per code, read from CatBoost itself. The
+client computes those bits and sends them encrypted, so a categorical level costs no
+bootstrap and a feature with thousands of categories does not widen the inputs (with
+1000 categories: 12.6\,s per request, where encoding the categories in the circuit needed
+31.6\,GB of server keys). The client thereby learns which categories each split groups
+together, which one query per category would tell it anyway.
+
+\paragraph{Per tree.} $D$ encrypted comparisons (or lookups of a category's bit), one
+PBS each, give the bits; their weighted sum is the leaf index, with no PBS. Then one PBS
+per feature the tree uses looks up that feature's column of the SHAP table at that
+index, and a clear 0/1 matrix adds the results into the output vector. So a request
+costs the sum over trees of (depth $+$ features used) bootstraps. The server never forms
+the prediction: the client computes it as base value plus the sum of the SHAP vector,
+which keeps prediction and explanation consistent by construction.
+
+\paragraph{Outputs.} Table entries are integers at a scale $s$. Rounding each tree's
+table so that every leaf's row keeps its rounded total moves each tree's contribution to
+the prediction by at most $1/(2s)$, so the prediction is off by at most $T/(2s)$. The
+scale $s$ is the largest for which every partial sum provably fits the output width
+(12 bits by default). Two smaller outputs drop the explanation: \emph{score} looks up
+each leaf's total once per tree ($D+1$ PBS) and returns the sum; \emph{decision} also
+compares it with a clear cut and returns one bit, as an approve-or-decline service would.
+
+The output width matters more than AUC shows. At 8 bits a 30-tree CatBoost model's
+served probability was up to 0.11 away from CatBoost's on test rows; at 12 bits, under
+0.005. The SHAP circuit's cost did not change, because its cryptographic parameters
+follow the input comparisons, not the table outputs.
+
+\paragraph{Types inferred from sample inputs.} Concrete infers the sign and width of
+every intermediate value from a set of sample inputs, and width hints do not set the
+sign. In version 0.3.0 a sample set that happened to produce only positive scores typed
+the score output as unsigned, and a negative score then decrypted as $2^{14}$ minus its
+magnitude; we found it on a rented server (Section~\ref{sec:speed}). Every output now
+carries an offset that keeps it non-negative, which the client subtracts, and the
+decision output compares a shifted non-negative value. We note it because any Concrete
+circuit whose sample inputs do not cover the sign of its outputs can fail the same way.
+
+\paragraph{Error probability.} Every PBS fails with a small probability. Concrete's
+default allows about $10^{-5}$ per lookup; with a few hundred lookups the compiler
+reports a chance of a wrong request between 1 in 3400 (3 trees) and 1 in 300 (30
+trees), and we saw 2 wrong answers in 6806 requests on a rented server. With
+Concrete-ML's settings ($2^{-40}$ per bootstrap, compressed keys and inputs) we saw none
+in 7500, at two to three times the server time. These settings are our defaults.
+
+\section{Accuracy and speed}\label{sec:speed}
+
+\paragraph{Which model to serve.} We first distilled larger models into small oblivious
+ensembles, in the spirit of distilling a forest into a single interpretable
+tree~\cite{condensedforest}. Three distilled trees of depth 6 lose 0.01 to 0.03 AUC
+against a 100-tree random forest (0.06 on German credit), but a CatBoost model of the
+same size trained on the labels does as well, so distillation is not where the value
+is. A bigger CatBoost model, served as it is, closes the gap
+(Table~\ref{tab:auc}; mean of 3 seeds, AUC of the integer model the circuit serves).
+
+\begin{table}[h]
+\centering
+\caption{Test AUC. PBS: bootstraps per request with the SHAP output.}\label{tab:auc}
+\begin{tabular}{lccc}
+\toprule
+data & forest, 100 trees & distilled, $30\times$ D6 & CatBoost, $30\times$ D4\\
+\midrule
+Adult & 0.918 & 0.905 & 0.921\\
+Taiwan credit default & 0.779 & 0.771 & 0.777\\
+Bank marketing & 0.924 & 0.910 & 0.925\\
+Breast cancer & 0.983 & 0.971 & 0.990\\
+German credit & 0.786 & 0.725 & 0.785\\
+\midrule
+PBS per request (mean) & & 345 & 229\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+So we recommend training CatBoost at depth 4 with about 30 trees and serving it
+directly, with its own exact SHAP values. Distillation remains for models one is handed
+(XGBoost, a forest): a small copy is fitted to the original's scores, and its
+explanation tables can be fitted to the original's SHAP values, which raises their
+cosine agreement with the original from 0.57--0.89 to 0.82--0.95 at 10 trees, at the
+cost that they are no longer the copy's own Shapley values.
+
+\paragraph{Against Concrete-ML.} Concrete-ML's tree models~\cite{concreteml} are the
+closest single-server alternative; they return the prediction only. We timed the
+recommended model against them on a rented server with \texttt{cipherforest} 0.3
+installed from PyPI next to Concrete-ML 1.9 in the same environment, so both used the
+same Concrete version: 8 vCPU (AMD EPYC 9655), seed 0, 20 requests per job, every answer
+checked against the plaintext model or Concrete-ML's own simulation
+(Table~\ref{tab:server}). Our jobs ran twice, before and after the fix of
+Section~\ref{sec:circuit}; the first run of Bank marketing's public-splits score output
+was the wrong answer that exposed it.
+
+\begin{table}[h]
+\centering
+\caption{Median server time per request on 8 vCPU, CatBoost $30\times$ depth 4 against
+Concrete-ML XGBoost with 30 trees. Two figures are the two runs.}\label{tab:server}
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+data & \multicolumn{3}{c}{ours} & \multicolumn{2}{c}{Concrete-ML (no SHAP)}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+ & secret splits, SHAP & public splits, SHAP & public, score & depth 4 & depth 6\\
+\midrule
+Adult & 2.39, 3.54\,s & 0.74, 0.57\,s & 0.42, 0.42\,s & 6.69\,s & 18.8\,s\\
+Taiwan & 2.80, 4.15\,s & 0.75, 0.56\,s & 0.55, 0.56\,s & 6.04\,s & 18.7\,s\\
+Bank & 4.15, 2.81\,s & 0.71, 0.69\,s & wrong, 0.42\,s & 6.72\,s & 21.1\,s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With secret splits and the explanation, ours was 1.5 to 2.8 times faster than
+Concrete-ML's trees of the same shape and 4.5 to 7.9 times faster than its depth-6
+trees, at similar AUC (Adult 0.921 against 0.918 and 0.919). The same job varied by up
+to 1.5 times between runs on this shared host, so the ranges are wide. Concrete-ML keeps
+smaller evaluation keys: 74\,MB against 271 to 273\,MB.
+
+On a desktop (Ryzen 5 3600, both pinned to the same 4 cores, one job at a time) the
+ratios were larger: 2.9 to 3.6 times faster than the same shape on four of five datasets
+(4.9 to 6.0\,s against 15.7 to 17.7\,s at 30 trees) and 6 to 11 times faster than depth
+6; on Breast cancer, where Concrete-ML's trees are small, 1.5 to 1.9 times. Ratios
+therefore belong to the machine they were measured on. The explanation itself is cheap:
+for this CatBoost model the score output was only 2\% to 10\% faster than the SHAP
+output, and for a distilled 30-tree model on Adult the SHAP output took 17.1\,s on 4
+desktop cores against 13.9\,s for the score alone, about a quarter more.
+
+\paragraph{Public splits.} Clients find the thresholds of a small model in a few hundred
+to a few thousand queries (Section~\ref{sec:attack}), so keeping them secret mostly costs
+the server its comparisons. As an option, the owner can put every split's feature and
+threshold in \texttt{client.json}; the client computes the comparison bits and the server
+only looks up the tables, which stay secret. On the server this answered with SHAP in
+0.56 to 0.75\,s, with 48\,MB of keys: 8 to 12 times faster than Concrete-ML's trees of the
+same shape, which return no explanation. What the client gains is the structure, which
+Section~\ref{sec:attack} prices.
+
+\paragraph{Multiclass.} A multiclass model shares its splits across classes, so the
+circuit compares once per tree and looks up once per class. On Covertype (7 classes,
+depth $4\times 30$) one request returned every class's score and SHAP values in 24.5\,s
+on the desktop, against about 53\,s for seven separate models, and the served class was
+CatBoost's on 99.8\% of test rows.
+
+\section{What a client learns from answers}\label{sec:attack}
+
+That explanations help model extraction is known~\cite{milli2019,autolycus}; the
+question here is how much, for a model served under encryption, where the server cannot
+see the inputs and so cannot spot suspicious ones. A client that may query the server
+can copy the model. The model is small, every threshold is one of the edges in
+\texttt{client.json}, and the answer is exact, so the attack is mostly bookkeeping:
+\begin{enumerate}
+\item Sweep each feature through its codes from a starting point; the output changes
+  only at a true threshold.
+\item Find which features share a tree: with SHAP, $\phi_f$ moves when $g$ moves;
+  without it, a two-feature sweep is not additive.
+\item The model is a sum of one table per maximal clique of that interaction graph, so
+  querying a grid over each clique and combining by inclusion--exclusion gives it
+  exactly.
+\end{enumerate}
+The attacker adds a starting point per round until its copy agrees with the server on
+200 fresh random queries, which count. Table~\ref{tab:attack} gives the median number of
+queries to a copy that matched the server on 5000 random inputs, over 10 seeds (four Bank
+marketing copies stopped early at 98.7\% to 99.7\%). The leak comes from the small model
+and the public edges, not from SHAP: the explanation saves the attacker 1.1 to 2 times
+the queries, not the 3 to 13 times a naive comparison suggests.
+
+\begin{table}[h]
+\centering
+\caption{Queries to an exact copy of a deployed 3-tree model (median of 10 seeds).}\label{tab:attack}
+\begin{tabular}{lccc}
+\toprule
+attacker & Adult & Taiwan & Bank marketing\\
+\midrule
+prediction only, every grid cell & 2547 & 28767 & 2962\\
+prediction only, interaction graph & 1382 & 2492 & 963\\
+prediction and SHAP, interaction graph & 687 & 2148 & 864\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Defences.} Each was measured from both sides, the honest client's loss and the
+attacker's cost, and for its cost under FHE.
+\begin{itemize}
+\item \emph{Noise on the outputs} (rounded Laplace, added by the server as a clear
+  integer): an attacker that repeats inputs pays $10^4$ times more at $b=0.5$. One that
+  fits the clique tables by least squares does far better: at $b=2$, where the honest
+  client already loses 0.01 AUC, an exact copy costs it 262K to 1M queries, 260 to 1800
+  times fewer than repeating, and a copy that agrees on 99\% of decisions a few thousand.
+  The server cannot spot repeats, since every query is a fresh ciphertext. Not a defence.
+\item \emph{Coarser outputs} (4 to 6 bits): at 4 bits the honest client's explanations
+  drift to cosine 0.80 to 0.88 with the exact ones, while the attacker pays at most about
+  5 times more.
+\item \emph{Uniform edges} keep the training quantiles out of \texttt{client.json} at
+  little AUC cost, but slow the attack by less than 2 times.
+\item \emph{Hidden edges} (the server quantises): the attacker bisects to every edge the
+  model uses, bit for bit, at 3 to 7 times the queries, while the circuit's wider
+  comparisons cost 130 to 200 times more server time.
+\item \emph{Approve/decline answers}, optionally with four reasons on a decline: a
+  learned copy agrees with 99\% of real decisions after 1600 to 3600 queries, and the
+  reasons help it little.
+\end{itemize}
+
+\paragraph{A bigger model.} All of the above is for a 3-tree model. On the recommended
+CatBoost model (depth 4, 30 trees) the exact attacker gives up in its first round: the
+interaction graph has maximal cliques of up to 7 features, whose grids hold millions of
+cells. A stronger attacker handed every threshold and every tree's feature set for free,
+fitting one table per tree by sparse least squares, needs 65K to 262K queries for a copy
+exact on 99\% of real inputs, against 700 to 2200 for the 3-tree model. The decisions are
+a different matter: that attacker agrees with 99\% of them after 16K to 65K queries, and
+the approve/decline attacker, which needs no structure, with about 97\% after 20K. Model
+size thus raised the price of an exact copy by two orders of magnitude, more than any
+output defence did, but not the price of a useful one. With public splits the client
+starts where the least-squares attacker started, so the exact copy is the
+65K-to-262K-query one; the decisions cost about the same either way.
+
+\paragraph{Budgets.} What the server can still do is count: it sees every request and the
+evaluation key it came with, and a new key costs the client an upload of hundreds of
+megabytes. The library's \texttt{BudgetedServer} caps the requests per key. At 500
+queries per key the approve/decline attacker's copy is at the majority-class share on
+Taiwan; by 2000, every attacker that has the edges agrees with 97.5\% or more of real
+decisions. A budget holds only as well as keys are tied to real accounts.
+
+\section{Related work}\label{sec:related}
+
+XorSHAP~\cite{xorshap} computes exact TreeSHAP for general tree ensembles under secure
+multiparty computation, about 4.5\,s per explanation for 60 trees of depth 4 and 100
+features, amortised over 100 samples; it needs several non-colluding servers, and we
+found no public code. Our approach needs one server but handles only oblivious trees.
+CipherExplain~\cite{cipherexplain} is a commercial service that computes SHAP under FHE
+for some model types; its SDK documents that for tree models SHAP runs in plaintext.
+Private tree inference without explanations is a larger field: Concrete-ML~\cite{concreteml}
+(TFHE, compared above), SortingHat~\cite{sortinghat} (TFHE), RCC-PDTE~\cite{levelup}
+(BFV), SilentWood~\cite{silentwood} for gradient-boosted forests, and protocols based on
+multiparty computation. Model extraction from prediction APIs was shown by Tram\`er et
+al.~\cite{tramer2016}, and from explanations by Milli et al.~\cite{milli2019} and
+AUTOLYCUS~\cite{autolycus}; our measurement is specific to encrypted serving, where the
+server cannot inspect or rate-limit by input. Distilling a random forest into one
+interpretable tree~\cite{condensedforest} pursues interpretability in the clear; here
+distillation served only to obtain an oblivious model, and serving CatBoost directly made
+it unnecessary.
+
+\section{Limits}\label{sec:limits}
+
+\begin{itemize}
+\item Oblivious trees only. CatBoost's CTRs over combinations of categorical features are
+  refused. Depth beyond 6 makes the per-leaf tables large; we have not split them.
+\item Each client sends 48 to 396\,MB of compressed evaluation keys once, and the server
+  holds them expanded, about 2\,GB per client in memory while they are loaded.
+\item All timings come from two kinds of machine (a desktop Ryzen 5 3600 in Docker, and
+  rented EPYC containers), and the ratios to Concrete-ML moved between them.
+\item The attacks are ones we built. A better attacker would only lower the costs.
+\item Membership inference from the explanations was not measured.
+\item Concrete is licensed BSD-3-Clause-Clear, and Zama states that commercial use needs
+  its patent licence.
+\end{itemize}
+
+\section*{Acknowledgements}
+Parts of the code, the experiments and this text were drafted with the help of an AI
+assistant (Claude, Anthropic). The author directed the work, checked the results against
+the raw outputs, and takes responsibility for the content.
+
+\begin{thebibliography}{99}
+\small
+
+\bibitem{lundberg2020}
+S.~M. Lundberg, G.~Erion, H.~Chen, A.~DeGrave, J.~M. Prutkin, B.~Nair, R.~Katz,
+J.~Himmelfarb, N.~Bansal, and S.-I. Lee.
+\newblock From local explanations to global understanding with explainable {AI} for trees.
+\newblock \emph{Nature Machine Intelligence}, 2(1):56--67, 2020.
+
+\bibitem{janzing2020}
+D.~Janzing, L.~Minorics, and P.~Bl\"obaum.
+\newblock Feature relevance quantification in explainable {AI}: A causal problem.
+\newblock In \emph{AISTATS}, 2020.
+
+\bibitem{catboost}
+L.~Prokhorenkova, G.~Gusev, A.~Vorobev, A.~V. Dorogush, and A.~Gulin.
+\newblock {CatBoost}: unbiased boosting with categorical features.
+\newblock In \emph{NeurIPS}, 2018.
+
+\bibitem{tfhe}
+I.~Chillotti, N.~Gama, M.~Georgieva, and M.~Izabach\`ene.
+\newblock {TFHE}: fast fully homomorphic encryption over the torus.
+\newblock \emph{Journal of Cryptology}, 33(1):34--91, 2020.
+
+\bibitem{concrete}
+Zama.
+\newblock Concrete: {TFHE} compiler that converts {Python} programs into {FHE}
+  equivalent.
+\newblock \url{https://github.com/zama-ai/concrete}.
+
+\bibitem{concreteml}
+Zama.
+\newblock Concrete {ML}: a privacy-preserving machine learning library using fully
+  homomorphic encryption.
+\newblock \url{https://github.com/zama-ai/concrete-ml}.
+
+\bibitem{xorshap}
+D.~Jetchev and M.~Vuille.
+\newblock {XorSHAP}: Privacy-preserving explainable {AI} for decision tree models.
+\newblock \emph{IACR Communications in Cryptology}, 1(4), 2024.
+\newblock IACR ePrint 2023/1859.
+
+\bibitem{cipherexplain}
+CipherExplain {SDK}.
+\newblock \url{https://pypi.org/project/cipherexplain/}, accessed December 2026.
+
+\bibitem{sortinghat}
+K.~Cong, D.~Das, J.~Park, and H.~V.~L. Pereira.
+\newblock {SortingHat}: Efficient private decision tree evaluation via homomorphic
+  encryption and transciphering.
+\newblock In \emph{ACM CCS}, 2022.
+
+\bibitem{levelup}
+R.~Akhavan Mahdavi, H.~Ni, D.~Linkov, and F.~Kerschbaum.
+\newblock Level up: Private non-interactive decision tree evaluation using levelled
+  homomorphic encryption.
+\newblock In \emph{ACM CCS}, 2023.
+
+\bibitem{silentwood}
+R.~Ko, A.~Kati, R.~Geelen, R.~Akhavan Mahdavi, B.~Yoon, J.~Shin, I.~Moroz,
+A.~Jappinen, Z.~Lin, M.~Onizuka, and F.~Kerschbaum.
+\newblock {SilentWood}: Private inference over gradient-boosting decision forests.
+\newblock arXiv:2411.15494, 2024.
+
+\bibitem{tramer2016}
+F.~Tram\`er, F.~Zhang, A.~Juels, M.~K. Reiter, and T.~Ristenpart.
+\newblock Stealing machine learning models via prediction {APIs}.
+\newblock In \emph{USENIX Security}, 2016.
+
+\bibitem{milli2019}
+S.~Milli, L.~Schmidt, A.~D. Dragan, and M.~Hardt.
+\newblock Model reconstruction from model explanations.
+\newblock In \emph{ACM FAT*}, 2019.
+
+\bibitem{autolycus}
+A.~C. Oksuz, A.~Halimi, and E.~Ayday.
+\newblock {AUTOLYCUS}: Exploiting explainable {AI} ({XAI}) for model extraction attacks
+  against interpretable models.
+\newblock \emph{Proceedings on Privacy Enhancing Technologies}, 2024(4):684--699, 2024.
+
+\bibitem{condensedforest}
+E.~D. Boztepe, C.~E. \"Ozbek, D.~Civelek, T.~B\"uy\"uktan{\i}r, M.~U\u{g}urelli,
+K.~Y{\i}ld{\i}z, M.~C. Kasapba\c{s}{\i}, and U.~\c{S}anver.
+\newblock Condensed {Forest}: An individual estimator projection framework for random
+  forest distillation.
+\newblock In \emph{International Conference on Artificial Intelligence Research and
+  Applications (ICAIRA)}, IEEE, 2026.
+
+\end{thebibliography}
+
+\end{document}
