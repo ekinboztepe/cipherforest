@@ -9,7 +9,9 @@ SHAP explanation. The server never sees the input, the prediction or the explana
   categorical features, missing values;
   the encrypted model routes every input exactly as CatBoost does, and its probability
   stays within 0.005 of CatBoost's.
-- **Exact SHAP in the same request**, at most a tenth slower than the prediction alone.
+- **Exact SHAP in the same request**, about 2% to 10% slower than the prediction alone
+  for a CatBoost model with secret splits (up to 1.7 times as long with public splits, where the
+  prediction alone is very cheap).
 - **One server, no trusted hardware, no second party.** About 5 to 6 s per request for
   30 trees of depth 4 on 4 desktop cores; 2.9 to 3.6 times faster than Concrete-ML's own
   trees of the same shape, which return no explanation, on four of our five benchmarks.
@@ -28,7 +30,8 @@ SHAP explanation. The server never sees the input, the prediction or the explana
    model into a few: every level tests one (feature, threshold) pair, so the D
    comparison bits of a sample are its leaf index.
 2. Interventional SHAP of an oblivious tree depends on the input only through
-   those D bits. The full SHAP vector of every leaf is computed once, in the clear.
+   those D bits ([Filom et al., 2024](https://arxiv.org/abs/2302.08434)). The full SHAP
+   vector of every leaf is computed once, in the clear.
 3. Under TFHE the server runs D encrypted comparisons and one lookup per output.
    The client decrypts the SHAP vector and gets the prediction as `base + sum(SHAP)`.
 
@@ -169,16 +172,23 @@ Concrete has no Windows wheels, hence the image.
   about 1000 to 2500 without SHAP outputs. The copies are exact, apart from some
   that stop early and get about 1% of inputs wrong
   ([experiments/RESULTS.md](https://github.com/ekinboztepe/cipherforest/blob/main/experiments/RESULTS.md)). None of the defences we
-  measured stops this. Noise on the outputs is averaged away by least squares.
+  measured stops useful copies. Noise on the outputs makes an exact copy dearer (16K to
+  66K queries at a level the honest client hardly notices, for an attacker given the
+  model's structure), but a copy that agrees with 99% of decisions still takes 1K to 4K.
   Hiding the edges behind server-side quantisation costs the client a few
   thousand more queries, and it recovers every edge the model uses bit for bit,
-  while the wider comparisons make the circuit 130 to 200 times as expensive.
+  while the wider comparisons make the circuit about 130 to 190 times as expensive by
+  Concrete's estimate if no decision may change (6 to 8 times on a coarse grid that
+  changes 0.2% to 1.7% of them).
   Evenly spaced edges keep the training quantiles private but not the model.
   Coarser outputs cost the honest client explanation quality long before they
   cost the attacker more than a few thousand queries.
-- A bigger model helps more than any of those. CatBoost at depth 4 with 30 trees
-  took 65K to 262K queries to copy exactly even with its structure given away, but
-  a copy that agrees with 99% of its decisions still took only 16K to 65K.
+- A bigger model raises the price without degrading the answers. For CatBoost at depth 4
+  with 30 trees an attacker given its structure needed 65K to 262K queries to match its
+  answers on 99% of real inputs, and 16K to 65K to match 99% of its decisions.
+- Possibly, from ciphertext noise: TFHE as used here is not circuit private, so nothing
+  proves that the noise in an answer says nothing about the tables. Not measured; see
+  [SECURITY.md](https://github.com/ekinboztepe/cipherforest/blob/main/SECURITY.md).
 
 Treat the deployed model as extractable by its clients. An approve/decline server
 slows copying to a few thousand queries but does not stop it, and `BudgetedServer`
@@ -197,8 +207,9 @@ walks through choosing the output, the budget and the settings.
   refits the tables to the teacher's values instead, prediction and circuit cost
   unchanged: cosine 0.82 to 0.95 at 10 trees. They are then no longer the student's
   own Shapley values.
-- Each client sends 215 to 396 MB of compressed evaluation keys, and the server
-  holds them expanded, about 1 to 1.5 GB per client.
+- Each client sends 48 MB (public splits) to 396 MB of compressed evaluation keys, up to
+  599 MB with thousands of categories, and the server holds them expanded, about 2 GB per
+  client while loaded.
 - With Concrete's default settings a request can decrypt to a wrong answer: the
   compiler reports a chance of about 1 in 3400 at 3 trees and 1 in 300 at 30, and we
   saw 2 in 6806 requests. `compile_model` therefore uses Concrete-ML's settings
@@ -212,8 +223,8 @@ walks through choosing the output, the budget and the settings.
 
 The closest work we know is XorSHAP (Jetchev and Vuille, [ePrint 2023/1859](https://eprint.iacr.org/2023/1859)):
 exact TreeSHAP for ordinary tree ensembles under secure multiparty computation, about
-4.5 s per prediction (100 at once, 60 trees of depth 4, 100 features). It needs several
-non-colluding servers; this needs one, but only works on oblivious trees. We found no
+4.5 s per prediction (100 at once, 60 trees of depth 4, 100 features). It needs two or
+more parties that do not all collude; this needs one server, but only works on oblivious trees. We found no
 public code for it.
 
 CipherExplain ([VaultBytes](https://github.com/VaultBytes/cipherexplain-examples), 2026) is a
