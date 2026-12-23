@@ -164,7 +164,7 @@ previous section is in the last column.
 | Bank marketing | 1 | 4K / 66K | 1K / 262K | 66K / >1M | 126M |
 | Bank marketing | 2 | 4K / 262K | 4K / >1M | 66K / >1M | 462M |
 
-- Output noise does not protect the model. At b = 2, where the honest client
+- Output noise makes an exact copy dearer but does not protect the decisions. At b = 2, where the honest client
   already loses 0.01 AUC and a fifth of its top-3 features, an exact copy costs
   262K queries on Adult and Bank marketing and 1M on Taiwan, 260 to 1800 times
   fewer than repeating.
@@ -980,9 +980,11 @@ thrown away.
   a few thousand per key still leaves most decisions to a copier.
 - SHAP outputs help the structured attacker by up to 4x here, as in Learning through
   the noise: each value carries the tables of fewer trees.
-- These attackers are ours, and a better one would do better. What we measured is that
-  model size, not any output defence, is what moved the exact-copy cost by two orders
-  of magnitude.
+- These attackers are ours, and a better one would do better. Against the same kind of
+  attacker on the 3-tree student (1K to 4K queries, "Learning through the noise"), 30
+  trees raised the exact-copy cost 16 to 256 times. Output noise reached the same range
+  (16K to 66K at b = 0.5, 262K to 1M at b = 2) but degrades the honest client's answers,
+  and left a 99%-decision copy at 1K to 4K.
 
 ## Trap leaves: proving a copy is one (`watermark_bench.py`)
 
