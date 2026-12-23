@@ -1,7 +1,26 @@
+<a href="https://github.com/ekinboztepe"><img src=".github/sigil.svg" width="72" align="right" alt="cipherforest sigil, 0x3C7EE7E77E3C183C"></a>
+
 # cipherforest
 
 Encrypted inference for tree models that returns the prediction *and* its exact
 SHAP explanation. The server never sees the input, the prediction or the explanation.
+
+- **Your CatBoost model as it is.** Binary, multiclass or regression; numeric and
+  categorical features, missing values;
+  the encrypted model routes every input exactly as CatBoost does, and its probability
+  stays within 0.005 of CatBoost's.
+- **Exact SHAP in the same request**, at most a tenth slower than the prediction alone.
+- **One server, no trusted hardware, no second party.** About 5 to 6 s per request for
+  30 trees of depth 4 on 4 desktop cores; 2.9 to 3.6 times faster than Concrete-ML's own
+  trees of the same shape, which return no explanation, on four of our five benchmarks.
+- **A faster mode if the splits may be public**: `public_splits=True` keeps the leaf
+  values and SHAP tables secret and lets the client compute the comparisons; 1.2 s per
+  request with SHAP and 48 MB of keys for the same model.
+- **Retrain without asking clients for new keys**, as long as the model keeps its shape.
+- **Measured leakage.** How fast clients can copy the model from its answers, which
+  defences help and which do not, all in [experiments/RESULTS.md](https://github.com/ekinboztepe/cipherforest/blob/main/experiments/RESULTS.md).
+- **No code needed** to go from a saved CatBoost model to server and client files:
+  `cipherforest prepare`, `cipherforest compile`.
 
 ## How it works
 
@@ -15,7 +34,9 @@ SHAP explanation. The server never sees the input, the prediction or the explana
 
 Splits are restricted to the quantiser edges, so encoding the inputs as integers
 is exact. The only error is fixed-point rounding of the outputs, bounded by
-`trees / (2 * scale)`.
+`trees / (2 * scale)`. With the default 12-bit outputs a 30-tree CatBoost model's
+probability stayed within 0.005 of CatBoost's on every test row; 8 bits, the old
+default, allowed up to 0.11.
 
 ## Use
 
@@ -24,12 +45,16 @@ pip install "cipherforest[catboost]"        # model preparation, any OS
 pip install "cipherforest[catboost,fhe]"    # plus the encrypted parts, Linux or macOS
 ```
 
-Not on PyPI yet: until then, `pip install "cipherforest[catboost] @ git+https://github.com/ekinboztepe/cipherforest"`.
-Concrete needs numpy below 2. Install everything in one command, as above; adding
+On a machine without a GPU, install CPU torch first (`pip install torch --index-url
+https://download.pytorch.org/whl/cpu`): Concrete pulls torch, and the default wheel brings
+2 GB of CUDA. Concrete needs numpy below 2. Install everything in one command, as above; adding
 CatBoost or pandas later on its own can pull numpy 2 and break the encrypted part.
 
-A CatBoost model with symmetric trees (CatBoost's default), one output and numeric
-features is served as it is:
+A CatBoost model with symmetric trees (CatBoost's default) and one output is served as
+it is. Missing values (NaN) go where the model's `nan_mode` sends them. Categorical
+features work too (`cat_features`, one-hot or CTR splits, `max_ctr_complexity=1`): pass
+the model object and `x_train`, and rows may hold categories as strings. Either way the
+encrypted model routes exactly as CatBoost does:
 
 ```python
 import cipherforest
@@ -58,7 +83,27 @@ model = cipherforest.distill(x_train, teacher.predict_proba(x_train)[:, 1], dept
 `x_train` adds training quantiles to the edges, so `client.json` does not list only
 the model's own thresholds. Imported SHAP values match brute-force Shapley values
 computed from CatBoost's own predictions to 1e-9, and `shap.TreeExplainer` to 1e-6
-(shap works in float32 there). A full run is in [examples/quickstart.py](examples/quickstart.py).
+(shap works in float32 there). A full run is in [examples/quickstart.py](https://github.com/ekinboztepe/cipherforest/blob/main/examples/quickstart.py).
+
+### Command line
+
+The same path without writing code, for a CatBoost model saved with `save_model`:
+
+```
+cipherforest prepare model.cbm --train x_train.csv --out model.json   # any OS
+cipherforest explain model.json --data x_test.csv > shap.csv           # any OS, in the clear
+cipherforest compile model.json --out artifacts                       # Linux or macOS
+```
+
+`prepare` prints the model's size, its cost in bootstraps per request and its
+largest difference from CatBoost's own score. `compile` takes `--output score` or
+`--output decision --threshold T` (see below).
+
+Other examples: [examples/http_server.py](https://github.com/ekinboztepe/cipherforest/blob/main/examples/http_server.py) is a small HTTP
+server and client for encrypted requests with a request budget per set of keys, and
+[examples/distill_other_model.py](https://github.com/ekinboztepe/cipherforest/blob/main/examples/distill_other_model.py) serves a
+scikit-learn gradient boosting model through a distilled copy whose explanation
+tables follow the original's SHAP values.
 
 ### Three outputs
 
@@ -75,36 +120,31 @@ on the desktop), and the decision costs the same as the score.
 
 ## Numbers
 
-Random forest teacher (100 trees) distilled to 3 oblivious trees of depth 6.
-Desktop (Ryzen 5 3600, 16 GB), Concrete 2.11 in a WSL2 VM; details in [experiments/RESULTS.md](experiments/RESULTS.md).
-Measured with Concrete's default settings, which are no longer ours (see Limits): the
-current default is 2 to 3 times slower and sends smaller keys.
+CatBoost depth 4 x 30 on Adult, as the package now serves it (12-bit outputs,
+Concrete-ML's error settings), against Concrete-ML 1.9's own XGBoost on the same
+desktop: Ryzen 5 3600, both pinned to the same 4 logical CPUs, 20 requests, every
+encrypted answer checked against the clear one.
 
-|                              | Adult             | Taiwan credit default |
-|------------------------------|-------------------|-----------------------|
-| AUC teacher / encrypted model | 0.918 / 0.897    | 0.774 / 0.763         |
-| server time per request (median) | 0.69 s        | 0.61 s                |
-| client encrypt / decrypt     | 6.7 ms / 1.9 ms   | 7.0 ms / 2.0 ms       |
-| evaluation keys (sent once)  | 566 MB            | 335 MB                |
-| max error vs plaintext model | 0.005             | 0.004                 |
+| | AUC | server time per request | evaluation keys (sent once) | returns |
+|---|---|---|---|---|
+| cipherforest, secret splits | 0.921 | 5.8 s | 271 MB | prediction + exact SHAP |
+| cipherforest, public splits | 0.921 | 1.2 s | 48 MB | prediction + exact SHAP |
+| Concrete-ML XGBoost, depth 4 x 30 | 0.918 | 17.6 s | 74 MB | prediction |
+| Concrete-ML XGBoost, depth 6 x 30 | 0.919 | 50.0 s | 74 MB | prediction |
 
-Every encrypted result was checked against the plaintext integer model: bit-exact.
+On a rented 8 vCPU server (EPYC 9655), with 0.3 installed from PyPI, the same model
+answered in 0.56 to 0.75 s with public splits and 2.4 to 4.2 s with secret ones, against
+6.0 to 6.7 s for Concrete-ML's depth-4 trees and 18.7 to 21.1 s for its depth-6 trees,
+on Adult, Taiwan credit default and Bank marketing.
 
-Against Concrete-ML's own XGBoost, on one rented 8 vCPU server (EPYC 9655P) with the
-same Concrete version and settings, over five datasets and up to five seeds, at 3 to
-30 trees:
-
-- 3.4 to 4.7 times faster on the three largest datasets, 2.3 to 3 times on German credit.
-- On Breast cancer the gap closes: 1.6 times at 3 trees, and at 30 trees Concrete-ML
-  is the faster one (0.7).
-- This also returns SHAP. Concrete-ML's trees are prediction only, but its keys are
-  3 to 5 times smaller, and at 30 trees its AUC is higher than our distilled student's
-  on all five, by 0.005 to 0.057. CatBoost served directly (depth 4, 30 trees) closes
-  that: from 0.004 below to 0.013 above Concrete-ML's XGBoost, with a smaller circuit
-  than the distilled 30 trees. We have not timed it against Concrete-ML on the server.
-
-Those ratios hold for that machine only; see the tables in
-[experiments/RESULTS.md](experiments/RESULTS.md).
+The served probability stays within 0.005 of CatBoost's. On four of five benchmark
+datasets the secret-splits model is 2.9 to 3.6 times faster than Concrete-ML's trees of
+the same shape, and 1.5 to 1.9 times on Breast cancer, where Concrete-ML's trees are
+small. An earlier comparison on a rented EPYC server, with distilled models, gave 3.4 to
+4.7 times against depth 6; ratios move with the machine. Multiclass (7 classes, all
+scores and SHAP in one request): 24.5 s. A feature with 1000 categories: 12.6 s. All
+tables, and what each number does and does not show, are in
+[experiments/RESULTS.md](https://github.com/ekinboztepe/cipherforest/blob/main/experiments/RESULTS.md).
 
 ## Running
 
@@ -128,7 +168,7 @@ Concrete has no Windows wheels, hence the image.
   it, prediction and SHAP, in about 700 to 2200 queries on the benchmarks here;
   about 1000 to 2500 without SHAP outputs. The copies are exact, apart from some
   that stop early and get about 1% of inputs wrong
-  ([experiments/RESULTS.md](experiments/RESULTS.md)). None of the defences we
+  ([experiments/RESULTS.md](https://github.com/ekinboztepe/cipherforest/blob/main/experiments/RESULTS.md)). None of the defences we
   measured stops this. Noise on the outputs is averaged away by least squares.
   Hiding the edges behind server-side quantisation costs the client a few
   thousand more queries, and it recovers every edge the model uses bit for bit,
@@ -136,10 +176,13 @@ Concrete has no Windows wheels, hence the image.
   Evenly spaced edges keep the training quantiles private but not the model.
   Coarser outputs cost the honest client explanation quality long before they
   cost the attacker more than a few thousand queries.
+- A bigger model helps more than any of those. CatBoost at depth 4 with 30 trees
+  took 65K to 262K queries to copy exactly even with its structure given away, but
+  a copy that agrees with 99% of its decisions still took only 16K to 65K.
 
 Treat the deployed model as extractable by its clients. An approve/decline server
 slows copying to a few thousand queries but does not stop it, and `BudgetedServer`
-caps the requests per set of evaluation keys. [docs/deploying.md](docs/deploying.md)
+caps the requests per set of evaluation keys. [docs/deploying.md](https://github.com/ekinboztepe/cipherforest/blob/main/docs/deploying.md)
 walks through choosing the output, the budget and the settings.
 
 ## Limits
@@ -183,7 +226,7 @@ one server, the comparison above), RCC-PDTE ([code](https://github.com/RasoulAM/
 BFV, one server), SortingHat (TFHE), SilentWood (BFV, client-aided, no public code)
 and MPC protocols such as Mostree and Kangaroo that need several servers.
 
-See [SECURITY.md](SECURITY.md) for the threat model, parameters and failure probability.
+See [SECURITY.md](https://github.com/ekinboztepe/cipherforest/blob/main/SECURITY.md) for the threat model, parameters and failure probability.
 
 ## Layout
 

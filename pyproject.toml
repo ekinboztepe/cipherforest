@@ -1,6 +1,6 @@
 [project]
 name = "cipherforest"
-version = "0.2.0"
+version = "0.3.1"
 description = "Encrypted tree inference with exact SHAP explanations over TFHE"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -17,8 +17,13 @@ classifiers = [
 ]
 dependencies = ["numpy>=1.26,<2.0"]
 
+[project.scripts]
+cipherforest = "cipherforest.cli:main"
+
 [project.urls]
 Repository = "https://github.com/ekinboztepe/cipherforest"
+Changelog = "https://github.com/ekinboztepe/cipherforest/blob/main/CHANGELOG.md"
+Results = "https://github.com/ekinboztepe/cipherforest/blob/main/experiments/RESULTS.md"
 
 [project.optional-dependencies]
 # Concrete has no Windows wheels; use docker/Dockerfile there

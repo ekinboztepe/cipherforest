@@ -539,6 +539,241 @@ the SHAP circuit's bootstrap count (depth + used features per tree).
 - So distil only what CatBoost cannot replace, a model you are handed rather than
   one you train; then use the teacher-fitted tables above for its explanations.
 
+## CatBoost served directly against Concrete-ML (`catboost_cml_bench.py`)
+
+The server benchmark above timed our distilled student. This times the model we now
+recommend, CatBoost at depth 4 imported with `from_catboost`, against Concrete-ML's
+XGBClassifier, on the desktop (Ryzen 5 3600), one job at a time in the same
+container (`docker/concrete-ml.Dockerfile`, Concrete 2.10), each pinned to the same 4
+CPUs (`--cpuset-cpus 0-3`) with 5 GB. Same settings for both (`SAFE`, which is
+Concrete-ML's). Seed 0, 20 requests per job; the median is over all 20, and the first
+request, the slowest, is in the max. Every encrypted answer of ours equalled
+`cipherforest.explain` bit for bit, and every XGB answer its own simulation. XGB at
+depth 4 is the same shape as ours; depth 6 is what the server benchmark used.
+
+| data | T | AUC CatBoost / XGB D4 / XGB D6 | CatBoost, SHAP | CatBoost, score | XGB D4 | XGB D6 | XGB D4 / CatBoost SHAP | XGB D6 / CatBoost SHAP |
+|---|---|---|---|---|---|---|---|---|
+| Adult | 10 | 0.909 / 0.905 / 0.912 | 2.22 s | 2.14 s | 7.64 s | 19.6 s | 3.4x | 8.8x |
+| Taiwan | 10 | 0.770 / 0.764 / 0.767 | 2.10 s | 2.06 s | 7.15 s | 21.4 s | 3.4x | 10.2x |
+| Bank | 10 | 0.903 / 0.909 / 0.918 | 2.28 s | 2.12 s | 7.20 s | 22.9 s | 3.2x | 10.1x |
+| German credit | 10 | 0.818 / 0.809 / 0.815 | 2.35 s | 2.17 s | 6.71 s | 13.9 s | 2.9x | 5.9x |
+| Breast cancer | 10 | 0.978 / 0.978 / 0.978 | 2.53 s | 2.34 s | 4.68 s | 4.71 s | 1.8x | 1.9x |
+| Adult | 30 | 0.921 / 0.918 / 0.919 | 4.85 s | 4.66 s | 17.6 s | 50.0 s | 3.6x | 10.3x |
+| Taiwan | 30 | 0.773 / 0.768 / 0.766 | 6.01 s | 5.49 s | 17.3 s | 55.5 s | 2.9x | 9.2x |
+| Bank | 30 | 0.927 / 0.924 / 0.932 | 5.79 s | 5.36 s | 17.7 s | 62.0 s | 3.1x | 10.7x |
+| German credit | 30 | 0.811 / 0.822 / 0.798 | 5.37 s | 4.89 s | 15.7 s | 34.5 s | 2.9x | 6.4x |
+| Breast cancer | 30 | 0.988 / 0.985 / 0.985 | 6.32 s | 5.82 s | 9.46 s | 9.88 s | 1.5x | 1.6x |
+
+PBS per request at T=30: CatBoost 208 to 239 with SHAP and 150 without, XGB 4080 at
+depth 4 (2460 on Breast cancer) and 10560 to 16230 at depth 6. Compressed evaluation
+keys: ours 216 to 279 MB, XGB 74 MB. Keygen on the client: ours 8 to 13 s, XGB 2.5 s.
+The first request of ours took 5 to 10 s, the rest about the median; XGB's first was
+no slower than the rest.
+
+- With SHAP, CatBoost served directly is 2.9x to 3.6x faster than Concrete-ML's trees
+  of the same shape on four of five datasets, and 6x to 11x faster than its depth-6
+  trees. Breast cancer stays the exception, 1.5x to 1.9x, as on the server: there
+  Concrete-ML's trees are small.
+- Unlike the distilled student, this model does not lose on accuracy: its AUC is
+  within 0.012 of the better XGB on every dataset at T=30, and above both on three.
+  One seed, so differences under about 0.01 mean nothing.
+- The explanation costs 2% to 10% over the score alone here, less than on the
+  distilled student (about 20%): depth-4 trees use few features each.
+- Concrete-ML's keys are still 3x to 4x smaller and its keygen 3x to 5x faster.
+- One machine, one seed, 4 CPUs of a desktop. The server benchmark's ratios
+  (distilled student, EPYC) were of the same order: 3.4x to 4.7x against depth 6.
+  Here the depth-6 gap is two to three times that, so the ratio depends on the machine, and
+  we report both rather than pick one.
+
+## Categorical features as CatBoost handles them (`categorical_bench.py`)
+
+So far every dataset reached CatBoost through `datasets._to_matrix`, which turns a
+category into its alphabetical position and fills missing numbers with the median.
+`from_catboost` now also takes models trained with `cat_features`: a one-hot or CTR
+split reads one feature's category, so it becomes a set (the bit of each category
+seen in training, plus one for anything unseen). The bits are read from CatBoost's
+own `calc_leaf_indexes`, not re-derived from its hashing and counters (what the client
+learns about them: Many categories, below). Missing numbers stay NaN and follow `nan_mode`.
+CTRs over combinations of features are rejected (`max_ctr_complexity=1`).
+
+CatBoost depth 4 x 30 trees, both ways, seeds 0 to 2. AUC of the served integer model;
+on every test row its score was within the output rounding bound of CatBoost's own.
+
+| data | AUC ordinal codes | AUC categorical | categorical levels | PBS ordinal / categorical |
+|---|---|---|---|---|
+| Adult | 0.921 | 0.922 | 38% | 210 / 214 |
+| Bank marketing | 0.925 | 0.924 | 44% | 226 / 228 |
+| German credit | 0.785 | 0.778 | 68% | 235 / 224 |
+
+German credit's three seeds spread over 0.72 to 0.82 either way; the means do not
+differ beyond that.
+
+Encrypted, Adult seed 0, 20 requests on the desktop (4 CPUs, `SAFE`), every answer
+equal to `explain`: 5.66 s per request with ordinal codes. With categories, looking up
+each category's bit in the circuit took 6.76 s (6.96 s in a first version that also
+split the numeric levels of such trees one by one); since the client sends the bits
+itself (next section) it takes 5.35 s.
+
+- Accuracy does not move: trees find much the same splits either way on these data.
+- What changes is who can use it. A CatBoost model trained the usual way, with
+  `cat_features` and missing values, is served as it is, exactly, without retraining
+  on recoded data, and the client sends its categories as they are.
+
+## Many categories
+
+A categorical split's bit depends only on the category, so the client can compute it.
+In the first version the client sent the category's code and the circuit looked its bit
+up, one bootstrap per categorical level, with the code as wide as the number of
+categories. Now the client sends the bits, one encrypted 0 or 1 per distinct categorical
+split, and the circuit only adds them into the leaf index: no bootstrap, and the number
+of categories no longer sets the input width. `client.json` then holds, per split, which
+categories go which way. The client could learn that anyway, by asking once with each
+category, so hiding it protected nothing (see SECURITY.md).
+
+Synthetic data, 20000 rows: a categorical feature whose categories have random target
+rates, plus a number; CatBoost depth 4 x 30 with CTR splits. Compile estimates, then
+11 encrypted requests on the desktop (4 CPUs), one with an unseen category, every
+answer equal to `explain` and within 0.008 of CatBoost:
+
+| categories | circuit looks the bit up: complexity, server keys | client sends the bits: complexity, server keys | server run | evaluation keys sent |
+|---|---|---|---|---|
+| 10 | 7.2e10, 5.3 GB | 8.3e10, 3.8 GB | | |
+| 100 | 6.7e10, 3.5 GB | 3.8e10, 1.7 GB | | |
+| 1000 | 9.2e11, 31.6 GB | 7.9e10, 2.9 GB | 12.6 s | 546 MB |
+| 3000 | no parameters found | 8.8e10, 2.4 GB | 14.6 s | 599 MB |
+
+- A feature with thousands of categories, such as a postcode, went from impossible on
+  this machine to about 13 to 15 s per request.
+- `client.json` grows with the categories (146 KB at 1000, 405 KB at 3000).
+- The 1000- and 3000-category models are slower than Adult's (5.4 s) for about the same
+  bootstrap count; each sends about 100 to 180 extra encrypted bits, and their keys are
+  twice the size. Not investigated further.
+
+## Public splits
+
+The extraction results say a client finds every threshold of the 3-tree models in a few
+hundred to a few thousand queries, bit for bit, even with the edges hidden (not checked
+at 30 trees). So keeping the splits secret mostly costs the server comparisons. `compile_model(..., public_splits=True)` writes each
+split's feature and threshold into `client.json` and lets the client compute the
+comparison bits, as for categories; the server only looks up the SHAP tables, which stay
+secret with the leaf values.
+
+CatBoost depth 4 x 30 on Adult, seed 0, 20 requests, desktop (4 CPUs), 12-bit outputs,
+every answer equal to `explain`. The client sends 80 encrypted bits, one per distinct
+split:
+
+| output | splits | bootstraps | server run | first request | evaluation keys |
+|---|---|---|---|---|---|
+| SHAP | secret | 208 | 5.83 s | 10.1 s | 271 MB |
+| SHAP | public | 88 | 1.23 s | 1.96 s | 48 MB |
+| score | secret | 150 | 6.12 s | 10.5 s | 324 MB |
+| score | public | 30 | 0.90 s | 1.70 s | 48 MB |
+
+What it gives away: the model's structure, which is what the least-squares attacker of
+"Copying the CatBoost model" was handed for free. With it, that attacker needed 65K to
+262K queries for an exact copy and 16K to 65K for a copy agreeing with 99% of the
+decisions; without it, the approve/decline attacker reached about 97% of decisions in
+20K. So public splits make an exact copy reachable at that cost, and change little for
+a copy of the decisions, which was the cheap one already.
+
+- With the SHAP output, public splits are 4.7 times faster than secret ones and their
+  keys 5.6 times smaller; the score output 6.8 times faster.
+- Against Concrete-ML's own trees of the same shape on the same machine (17.6 s, 74 MB
+  keys, no explanation), that is 14 times faster with SHAP, with smaller keys.
+- Not the default: it is the owner's call whether the structure may be seen.
+
+## Retraining without new keys (`key_reuse_bench.py`)
+
+A client uploads 215 to 280 MB of evaluation keys, and a model retrained every month
+would make every client do it again. `compile_model(..., same_keys_as=old
+client.json)` compiles the new model within the old deployment's keyset (Concrete's
+keyset restriction); the server keeps the evaluation keys it holds and the client its
+secret key (`Client.load(..., keys=old.secret_keys())`).
+
+Old deployment: CatBoost depth 4 x 30 on Adult, trained on half of the training split.
+Each new model was compiled within its keys, served with the old evaluation keys and
+decrypted with the old secret key, 10 requests, every answer equal to `explain`; and
+compiled freely for comparison. Concrete 2.11, desktop, 4 CPUs.
+
+| new model | fits the old keys | server run, old keys / new keys |
+|---|---|---|
+| retrained on the other half, other seed | yes | 5.99 s / 5.88 s |
+| 60 trees instead of 30 | yes | 11.5 s / 11.7 s |
+| prediction-only output | yes | 5.32 s / 5.36 s |
+| depth 6 instead of 4 | no | |
+| categorical features instead of ordinal codes | no | |
+
+- The usual case, retraining the same shape on new data, keeps every client's keys at
+  no cost: the restricted circuit's complexity estimate is the same as the free one's.
+- Concrete 2.11 compiled the depth-6 and categorical models "within" the old keyset
+  but chose other keys anyway, and running them with the old keys crashed the server
+  (a segmentation fault in a keyswitch). `compile_model` therefore compares the two
+  keysets and raises a ValueError unless they are identical.
+- Concrete's single-parameter strategy (`mono`) made the categorical model fit too,
+  but every request about twice as slow (11.8 s against 6.0 s for the retrained
+  model), so it is not the default.
+
+## Output precision (`precision_bench.py`)
+
+Every SHAP value is rounded to `output_bits` and each tree can move the prediction by
+up to 1/(2s). AUC hides this, because rounding rarely reorders rows, but the probability
+a client reads can be off. CatBoost depth 4 x 30, seed 0, largest error over the test
+split against CatBoost's own score:
+
+| data | probability error at 8 / 10 / 12 bits | log-odds error at 8 / 10 / 12 bits |
+|---|---|---|
+| Adult | 0.060 / 0.012 / 0.004 | 0.31 / 0.06 / 0.02 |
+| Taiwan | 0.045 / 0.012 / 0.002 | 0.25 / 0.05 / 0.01 |
+| Bank marketing | 0.108 / 0.020 / 0.004 | 0.44 / 0.10 / 0.02 |
+| Breast cancer | 0.020 / 0.004 / 0.002 | 0.20 / 0.19 / 0.20 |
+| German credit | 0.029 / 0.007 / 0.001 | 0.14 / 0.03 / 0.01 |
+
+(Breast cancer's log-odds error stays at 0.2 because its scores reach about 10, where
+the scale is set by the largest SHAP values; in probability that is nothing.)
+
+Encrypted on Adult, 20 requests each, desktop, 4 CPUs:
+
+| output | 8 bits | 10 bits | 12 bits |
+|---|---|---|---|
+| SHAP | 5.61 s, 271 MB | 5.82 s, 271 MB | 5.67 s, 271 MB |
+| score | 5.24 s, 271 MB | 5.30 s, 271 MB | 5.90 s, 324 MB |
+
+Concrete's complexity estimate for the SHAP circuit was the same at 8 and 12 bits on
+every model we compiled (distilled depth 6 at 3 and 30 trees, CatBoost depth 4 at 30
+and 100, depth 6 at 30): its parameters follow the input comparisons, not the table
+outputs. Score and decision circuits rose by 0% to 26% and needed 20% to 45% larger
+server keys.
+
+- At 8 bits a client could read a probability 0.11 off CatBoost's. The default is now
+  12 bits: under 0.005 everywhere above, and the SHAP output costs nothing for it.
+- `output_bits=8` remains for score and decision deployments that need every
+  millisecond and can live with the error.
+- Earlier sections were measured at 8 bits; their AUC figures would barely move, their
+  error figures would shrink.
+
+## Multiclass models (`multiclass_bench.py`)
+
+A multiclass CatBoost model keeps one leaf value per class but shares every split, so
+`MultiClassModel` compares once per tree and looks up once per class. Covertype (7
+cover types, 54 features), 20000 rows sampled with seed 0, a quarter held out, CatBoost
+MultiClass depth 4 x 30.
+
+- Accuracy: CatBoost 0.734, the served model 0.734; the served class (argmax of the
+  class scores) was CatBoost's on 99.82% of test rows, and the largest probability error
+  after softmax 0.006.
+- Bootstraps per request with SHAP: 876, against 1596 for seven separate models.
+
+Encrypted, 10 requests, every answer equal to `explain`, desktop, 4 CPUs:
+
+| | all 7 classes in one pass | one class alone | 7 separate models (7 x one class) |
+|---|---|---|---|
+| SHAP output | 24.5 s | 7.5 s | about 53 s |
+| score output | 22.9 s | 7.5 s | about 52 s |
+
+Keys are 229 MB (SHAP) and 284 MB (score) either way. Sharing the comparisons makes
+one pass for all classes about 2.2 times faster than a model per class. The score
+output saves little here: with seven tables per tree, the lookups that remain dominate.
+
 ## Explanations fitted to the teacher (`align_bench.py`)
 
 The student's exact SHAP values explain the student. When it stands in for a
@@ -618,10 +853,8 @@ each through the exported files on Adult, Docker on the desktop (4 CPUs, Ryzen 5
   bootstraps add 16%: the comparison runs on 4 bits after flooring the difference,
   which keeps its sign exact. Its keys are larger
   (1.5 to 2.7 GB expanded), because that last bootstrap needs its own parameters.
-- Against Concrete-ML on the same output, the prediction alone, we did not time the
-  two on one machine. From server_bench (3.4x to 4.7x with SHAP on the three large
-  datasets) and the 1.2x above, expect roughly 4x to 6x there; on Breast cancer
-  at T=30 Concrete-ML stays faster.
+- Against Concrete-ML on the same output, the prediction alone, see the CatBoost
+  section above: timed there on one machine, for CatBoost rather than this student.
 
 ## Label-only answers (`label_bench.py`)
 
@@ -674,6 +907,193 @@ with the share of the majority answer, 1 - adverse share or the adverse share.
   MB. The last column is the copy's agreement under such a budget: at 500 queries
   per key it is at the majority share on Taiwan and Adult's attacker reaches 0.91;
   by 2000 every attacker with the edges is at 0.975 or better.
+
+## Copying the CatBoost model (`catboost_attack_bench.py`, `catboost_tables_bench.py`)
+
+Every attack above ran on the 3-tree distilled student. The model we recommend is
+CatBoost at depth 4 with 30 trees: more trees, more features (13, 23 and 16 of them
+on Adult, Taiwan and Bank marketing) and more interactions. Same attacks, same split
+as the e2e models, CatBoost at 10 and 30 trees imported with 32 training quantiles as
+edges, so `client.json` lists the same kind of edges as before.
+
+**The exact attacker** of Extraction (5 seeds). Median queries to a copy that matched
+the server on 5000 random inputs:
+
+| data | trees | prediction only, graph | prediction + SHAP, graph |
+|---|---|---|---|
+| Adult | 10 | 5232 | 3406 |
+| Taiwan | 10 | 5406 | 2904 (4 of 5 copied) |
+| Bank marketing | 10 | 9657 | 6714 |
+| all three | 30 | no copy | no copy |
+
+At 10 trees copying costs 1.4 to 10 times what it cost on the student. At 30 trees the
+attacker gives up every time, in its first round on 29 of 30 runs (one Bank marketing run
+got to a second round and 98K queries): the interaction graph has maximal
+cliques of up to 7 features, and the grids over them hold about 5 million cells on
+Adult, past its limit of 2^17 per clique. That is a limit of the clique decomposition,
+not proof the model is safe: it is still a sum of 30 tables over at most 4 features.
+
+**A stronger attacker** that is handed every threshold and every tree's feature set
+for free, asks n random inputs once and fits one table per tree by sparse least
+squares, on the prediction or on each SHAP value. 46K, 56K and 95K unknowns at 30
+trees. Since the structure is free its costs are a lower bound for this kind of
+attack. Queries until both seeds' copies agree with the server on 99% of the test
+split, exactly (after rounding to the output grid) / on the decision (score above 0):
+
+| data | trees | prediction only | prediction + SHAP |
+|---|---|---|---|
+| Adult | 10 | 4K / 1K | 4K / 1K |
+| Taiwan | 10 | 16K / 1K | 16K / 1K |
+| Bank marketing | 10 | 16K / 4K | 65K / 4K |
+| Adult | 30 | 262K / 65K | 65K / 16K |
+| Taiwan | 30 | 262K / 65K | 262K / 16K |
+| Bank marketing | 30 | 262K / 65K | 262K / 65K |
+
+Budgets are powers of 4 from 1K to 262K, so each figure is the first budget that got
+there. At 262K every copy was exact on at least 99.0% of the test split.
+
+**The approve/decline attacker** of Label-only answers, with the decision at a score
+of 0 (probability 0.5), 3 seeds, 20000 queries at most. Agreement with the server's
+decisions on the test split, median:
+
+| data | trees | reasons | majority share | q to 99% | at 1000 / 5000 / 20000 |
+|---|---|---|---|---|---|
+| Adult | 10 | no / 4 | 0.836 | 7199 / 6566 | 0.958 / 0.988 / 0.993 |
+| Taiwan | 10 | no / 4 | 0.887 | 4673 / 4601 | 0.981 / 0.987 / 0.996 |
+| Bank marketing | 10 | no / 4 | 0.942 | 8616 / 6398 | 0.974 / 0.988 / 0.994 |
+| Adult | 30 | no / 4 | 0.817 | > 20000 | 0.910 / 0.912 / 0.969 |
+| Taiwan | 30 | no / 4 | 0.879 | > 20000 | 0.953 / 0.970 / 0.975 |
+| Bank marketing | 30 | no / 4 | 0.914 | > 20000 | 0.937 / 0.964 / 0.975 |
+
+The agreement columns are for the attacker without reasons; with reasons they are
+within 0.04. A first run put the decision at 0.5 as for the student, whose score is a
+probability; CatBoost's is log-odds, so that run decided at the wrong place and was
+thrown away.
+
+- The bigger model is harder to copy exactly. An exact copy of the 30-tree model
+  takes 65K to 262K queries even when the structure comes for free, against 700 to
+  2200 for the student, and the attacker that has to find the structure itself does
+  not get there at all.
+- Copying the decisions is still cheap. The structured attacker agrees with 99% of
+  real decisions after 16K to 65K queries, and the approve/decline attacker reaches
+  about 97% within 20000 (99% within 4600 to 8600 at 10 trees). A request budget of
+  a few thousand per key still leaves most decisions to a copier.
+- SHAP outputs help the structured attacker by up to 4x here, as in Learning through
+  the noise: each value carries the tables of fewer trees.
+- These attackers are ours, and a better one would do better. What we measured is that
+  model size, not any output defence, is what moved the exact-copy cost by two orders
+  of magnitude.
+
+## Trap leaves: proving a copy is one (`watermark_bench.py`)
+
+Map makers add streets that do not exist so that a copied map gives itself away. The
+copying results above say a client can copy the decisions of even the 30-tree model;
+can the owner at least prove that a suspect model is a copy? Watermarking tree
+ensembles is not new (Calzavara et al., arXiv 2410.04570, for random forests, by
+misclassifying a trigger set); this variant hides the mark where real data never go.
+
+CatBoost depth 4 x 30, seed 0. The owner takes leaves that no training row reaches but
+some input can (their comparisons do not contradict each other) and adds s * 4 in
+log-odds to each, s a secret random sign. A trigger is a training row changed just
+enough to reach that leaf. A suspect's decisions on the triggers are compared with s;
+the p-value is the chance of that many matches if the suspect's decisions had nothing
+to do with s.
+
+| | Adult | Taiwan | Bank marketing |
+|---|---|---|---|
+| trap leaves available (all used) | 20 | 30 | 15 |
+| test rows that land in a trap | 0.008% | 0.04% | 0.02% |
+| test decisions changed | 0.25% | 0.13% | 0.06% |
+| watermarked model: matches, p | 20/20, 1e-6 | 28/30, 4e-7 | 15/15, 3e-5 |
+| 12 unrelated models: lowest p | 0.25 | 0.02 | 0.30 |
+| tables copy, 16K / 65K / 262K queries: p | 2e-5 / 2e-5 / 1e-6 | 7e-4 / 4e-6 / 4e-7 | 0.15 / 5e-4 / 3e-5 |
+| learned copy, uniform queries, same budgets: p | 6e-3 / 2e-4 / 2e-4 | 7e-4 / 4e-6 / 4e-7 | 0.02 / 5e-4 / 3e-5 |
+| learned copy, real rows (5K, 20K, all): p | 0.87 / 0.75 / 0.59 | 0.05 / 0.05 / 0.05 | 0.70 / 0.94 / 0.70 |
+| ... that copy's agreement with the server on test decisions | 0.979 / 0.991 / 0.993 | 0.981 / 0.986 / 0.985 | 0.975 / 0.982 / 0.985 |
+
+The unrelated models are CatBoost with seeds 1 to 10 on the same data, the same model
+without the mark, and one trained on the test split.
+
+- Copies made the way our attackers make them, from uniform random queries, carry the
+  mark: from 65K queries on every dataset the match is beyond chance (p 5e-4 or lower),
+  while no unrelated model got below 0.02.
+- A copier with real data does not. Its queries never reach the traps, its copy agrees
+  with 97.5% to 99.3% of the server's real decisions, and its matches on the triggers are
+  at chance. Since that is also the cheapest useful copy, the mark proves little against
+  the attacker that matters most.
+- It is not free either: the mark widens the outputs, the scale falls by a third to a
+  half, and the coarser rounding flips 0.06% to 0.25% of test decisions; a few real
+  rows (up to 0.04%) do land in a trap.
+- So this is a finding, not a feature: trap leaves are not in the package.
+
+## Cores per request
+
+CatBoost depth 4 x 30 on Adult, 12-bit outputs, `SAFE`, 10 requests, median server time,
+the container pinned to the given logical CPUs of the desktop (Ryzen 5 3600, 6 cores,
+12 threads; WSL2 limited to 6 logical CPUs):
+
+| logical CPUs | 1 | 2 | 4 | 6 |
+|---|---|---|---|---|
+| server run | 13.1 s | 7.7 s | 5.6 s | 5.7 s |
+
+Concrete already spreads a request over the cores (`loop_parallelize`, on by default):
+with it off, 4 CPUs took 13.2 s, and its dataflow mode (`dataflow_parallelize=True`)
+took 14.7 s, so neither is worth changing. Two single-CPU workers side by side took
+14.8 s each, 0.136 requests per second against 0.129 for one worker on both CPUs:
+for throughput, splitting cores between workers barely helps here. Which logical CPUs
+share a physical core is not visible from WSL, so "4 CPUs" in the desktop tables of
+this file may be as few as 2 physical cores.
+
+## Memory per client (`KeyStore`)
+
+CatBoost depth 4 x 30 on Adult, desktop, 4 CPUs. Loading a client's compressed
+evaluation keys (271 MB) took 1.5 to 1.9 s and added about 270 MB to the server's
+memory; the first request with them took 10.8 s instead of 5.6 s and added about 1.7 GB
+more, Concrete expanding the keys. So each client kept in memory costs about 2 GB, which
+also explains the slow first request in every table above.
+
+`KeyStore` keeps uploaded keys on disk and loads only the most recently used few. With
+one loaded and three clients asking in turn, twice round, every answer correct, the
+server stayed at 2.85 GB throughout (1.4 GB before any keys); each client, evicted
+since its last request, waited 2.3 to 10.5 s for its keys and 8.8 to 9.8 s for its
+answer. Without eviction the three would need about 7 GB, more than this machine's
+container had.
+
+## 0.3 on a rented server (`server_v3_bench.py`)
+
+cipherforest 0.3.0 installed from PyPI, nothing from the repository but this script,
+next to Concrete-ML 1.9.0 in the same environment (so both on Concrete 2.10), on a
+Runpod cpu3c pod: 8 vCPU, AMD EPYC 9655, EU-RO-1. CatBoost depth 4 x 30, seed 0, 20
+requests per job, every answer checked (ours against `explain`, Concrete-ML against its
+simulation). Our jobs ran twice: with 0.3.0, then with the fix below. Medians per
+request; where there are two figures, they are the two runs.
+
+| data | AUC CatBoost / XGB D4 / XGB D6 | public splits, SHAP | public, score | secret splits, SHAP | XGB D4 | XGB D6 |
+|---|---|---|---|---|---|---|
+| Adult | 0.921 / 0.918 / 0.919 | 0.74, 0.57 s | 0.42, 0.42 s | 2.39, 3.54 s | 6.69 s | 18.8 s |
+| Taiwan | 0.773 / 0.768 / 0.766 | 0.75, 0.56 s | 0.55, 0.56 s | 2.80, 4.15 s | 6.04 s | 18.7 s |
+| Bank | 0.928 / 0.924 / 0.932 | 0.71, 0.69 s | wrong, 0.42 s | 4.15, 2.81 s | 6.72 s | 21.1 s |
+
+Evaluation keys: 48 MB with public splits (72 MB for Taiwan's score circuit), 271 to
+273 MB with secret ones, 74 MB for Concrete-ML.
+
+- With SHAP, public splits answered in 0.56 to 0.75 s: 8 to 12 times faster than
+  Concrete-ML's trees of the same shape and 25 to 33 times faster than its depth-6
+  trees, both without an explanation.
+- Secret splits: 1.5 to 2.8 times faster than XGB depth 4 and 4.5 to 7.9 times faster
+  than depth 6. The same job varied by up to 1.5 times between the two runs on this
+  shared host, so the ranges are wide.
+- **A bug, found here.** With 0.3.0, Bank marketing's public-splits score circuit
+  decrypted its first answer to 141.0 instead of -4.43. Concrete takes every node's sign
+  and width from the inputset, and `fhe.hint` sets only the width: this inputset
+  happened to give only positive scores, so the output was typed unsigned and -499
+  came back as 2^14 - 499. Secret splits had been right only because their inputset
+  happened to include a negative score, and the decision output had the same flaw.
+  Fixed in 0.3.1: every output carries an offset that keeps it non-negative and the
+  client subtracts, the decision compares a shifted non-negative value, and a test
+  compiles a model from inputs that score only positive while others score negative.
+  The second run is with that fix; all its answers were right.
+- Cost of the session: about one hour of the pod, $0.24.
 
 ## Published numbers, not measured here
 
