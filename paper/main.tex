@@ -54,8 +54,8 @@ whoever runs the model, and the model owner may not want to give the model away.
 Fully homomorphic encryption (FHE) addresses the first goal: the client encrypts its
 input, the server evaluates the model on the ciphertext, and only the client can decrypt
 the answer. Existing open-source FHE tree inference returns the prediction alone,
-however, and computing a Shapley explanation~\cite{lundberg2020} under encryption is
-generally far more expensive than the prediction.
+however, and computing a Shapley explanation~\cite{lundberg2020} in general takes
+many evaluations of the model, which is costly under encryption.
 
 For \emph{oblivious} trees, where every node of a level tests the same feature against
 the same threshold, the exact interventional SHAP vector is a function of the leaf the
@@ -167,8 +167,8 @@ computed from CatBoost's own predictions, and to $10^{-6}$ with
 \paragraph{Inputs.} Each feature has a sorted list of edges, and the client encodes $x$
 as the number of edges below it. Every threshold of the model is one of these edges, say
 $e_k$, so $x > e_k$ exactly when the code is above $k$, and encoding loses nothing for
-the model's decisions. For CatBoost the edges are the model's own borders plus 32
-training quantiles per feature, so \texttt{client.json} does not list only the
+the model's decisions. For CatBoost the edges are the model's own borders plus up to
+31 training quantiles per feature (32 bins), so \texttt{client.json} does not list only the
 thresholds. (CatBoost compares in single precision, so inputs should be single-precision
 values; another input lying between a border and its nearest float may route differently.) A missing value is encoded below or above every edge, as the model's NaN
 mode sends it. A categorical feature is encoded as the position of its category in the
@@ -360,7 +360,7 @@ sides, the honest client's loss and the attacker's cost.
   attacker that fits the clique tables by least squares does far better. We gave it the
   thresholds and the interaction graph for free; finding those through noise was not
   measured. From predictions and SHAP values its exact copy costs 1K to 4K queries without
-  noise, 16K to 66K at $b=0.5$, where the honest client loses almost nothing (AUC 0.002 at
+  noise, 16K to 65K at $b=0.5$, where the honest client loses almost nothing (AUC 0.002 at
   most), and 262K to 1M at $b=2$, where it loses about 0.01 AUC. So noise does raise the
   price of an exact copy. It does not protect the decisions: a copy that agrees on 99\% of
   them costs 1K to 4K queries at every one of these noise levels.
